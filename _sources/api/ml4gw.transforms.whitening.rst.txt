@@ -1,0 +1,15 @@
+ml4gw.transforms.whitening
+==========================
+
+.. automodule:: ml4gw.transforms.whitening
+
+   
+   .. rubric:: Classes
+
+   .. autosummary::
+   
+      FixedMinimumPhaseWhiten
+      FixedWhiten
+      MinimumPhaseWhiten
+      Whiten
+   
