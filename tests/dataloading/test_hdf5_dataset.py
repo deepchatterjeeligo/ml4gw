@@ -1,8 +1,9 @@
 import h5py
 import numpy as np
 import pytest
+import torch
 
-from ml4gw.dataloading import Hdf5TimeSeriesDataset
+from ml4gw.dataloading import Hdf5TimeSeriesDataset, Hdf5WaveformLoader
 
 
 class TestHdf5TimeSeriesDataset:
@@ -200,3 +201,100 @@ class TestHdf5TimeSeriesDataset:
                 coincident=True,
                 num_files_per_batch=len(fnames) + 1,
             )
+
+
+class TestHdf5WaveformLoader:
+    @pytest.fixture(params=[None, "injections/waveforms"])
+    def path(self, request):
+        return request.param
+
+    @pytest.fixture
+    def waveform_files(self, tmp_path, path):
+        channels = ["cross", "plus"]
+        waveform_size = 8
+        fnames = []
+        for i, rows in enumerate([12, 36]):
+            fname = tmp_path / f"{i}.h5"
+            fnames.append(fname)
+            data = (
+                np.arange(rows)[:, None] + np.arange(waveform_size) + 100 * i
+            )
+            with h5py.File(fname, "w") as f:
+                group = f if path is None else f.create_group(path)
+                group.create_dataset("cross", data=data, chunks=True)
+                group.create_dataset("plus", data=-data, chunks=True)
+        return fnames, channels, waveform_size
+
+    @pytest.fixture
+    def loader(self, waveform_files, path, monkeypatch):
+        fnames, channels, _ = waveform_files
+
+        def unexpected_open(*args, **kwargs):
+            pytest.fail("HDF5 file opened during construction")
+
+        with monkeypatch.context() as m:
+            m.setattr(h5py, "File", unexpected_open)
+            return Hdf5WaveformLoader(
+                iter(fnames),
+                iter(channels),
+                batch_size=11,
+                batches_per_epoch=5,
+                chunk_size=4,
+                path=path,
+            )
+
+    def test_sample_batch(self, loader, waveform_files):
+        _, _, waveform_size = waveform_files
+        batches = list(loader)
+        assert len(batches) == len(loader) == 5
+        for batch in batches:
+            assert batch.shape == (11, 2, waveform_size)
+            cross = batch[:, 0]
+            torch.testing.assert_close(batch[:, 1], -cross)
+            assert (torch.diff(cross, dim=1) == 1).all()
+            for block in cross.split(4):
+                assert (torch.diff(block[:, 0]) == 1).all()
+
+    def test_file_sampling(self, loader, monkeypatch):
+        rng = np.random.default_rng(123)
+        monkeypatch.setattr(np.random, "choice", rng.choice)
+        assert loader.total == 48
+        np.testing.assert_allclose(loader.probs, [0.25, 0.75])
+        rows = torch.stack(
+            [loader.sample_batch()[::4, 0, 0] for _ in range(200)]
+        )
+        fraction = (rows >= 100).double().mean().item()
+        assert fraction == pytest.approx(0.75, abs=0.05)
+
+    @pytest.mark.parametrize("batch_size, chunk_size", [(13, 20), (20, 13)])
+    def test_file_too_small(
+        self, waveform_files, path, batch_size, chunk_size
+    ):
+        fnames, channels, _ = waveform_files
+        loader = Hdf5WaveformLoader(
+            fnames[::-1],
+            channels,
+            batch_size=batch_size,
+            batches_per_epoch=1,
+            chunk_size=chunk_size,
+            path=path,
+        )
+        with pytest.raises(ValueError) as error:
+            next(iter(loader))
+        assert str(error.value) == (
+            f"File {fnames[0]} contains 12 waveform rows, "
+            "but at least 13 are required"
+        )
+
+    def test_multi_worker_epoch(self, loader, waveform_files):
+        _, _, waveform_size = waveform_files
+        assert loader.total == 48
+        dataloader = torch.utils.data.DataLoader(
+            loader,
+            batch_size=None,
+            num_workers=2,
+            multiprocessing_context="spawn",
+        )
+        batches = list(dataloader)
+        assert len(batches) == len(dataloader) == 5
+        assert all(batch.shape == (11, 2, waveform_size) for batch in batches)
