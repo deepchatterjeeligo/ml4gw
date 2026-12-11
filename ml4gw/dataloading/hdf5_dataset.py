@@ -1,5 +1,9 @@
+import math
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import ExitStack
+from functools import cached_property
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -10,6 +14,14 @@ from ..types import WaveformTensor
 
 class ContiguousHdf5Warning(Warning):
     pass
+
+
+def _batches_for_worker(batches_per_epoch: int) -> int:
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is None:
+        return batches_per_epoch
+    num_batches, remainder = divmod(batches_per_epoch, worker_info.num_workers)
+    return num_batches + (worker_info.id < remainder)
 
 
 class Hdf5TimeSeriesDataset(torch.utils.data.IterableDataset):
@@ -193,15 +205,122 @@ class Hdf5TimeSeriesDataset(torch.utils.data.IterableDataset):
         return torch.Tensor(x)
 
     def __iter__(self) -> WaveformTensor:
-        worker_info = torch.utils.data.get_worker_info()
-        if worker_info is None:
-            num_batches = self.batches_per_epoch
-        else:
-            num_batches, remainder = divmod(
-                self.batches_per_epoch, worker_info.num_workers
-            )
-            if worker_info.id < remainder:
-                num_batches += 1
+        for _ in range(_batches_for_worker(self.batches_per_epoch)):
+            yield self.sample_batch()
 
-        for _ in range(num_batches):
+
+class Hdf5WaveformLoader(torch.utils.data.IterableDataset):
+    """
+    Iterable dataset that samples batches of whole waveforms from HDF5
+    datasets of shape ``(num_waveforms, waveform_size)``. Each read loads
+    a contiguous block of rows, shared across channels, from a file
+    chosen with probability proportional to its number of waveforms.
+    Chunked HDF5 storage is recommended for faster reads.
+
+    Args:
+        fnames:
+            Paths to HDF5 files from which to sample data.
+        channels:
+            Datasets to read and stack along the channel axis.
+        batch_size:
+            Number of waveforms to load per batch.
+        batches_per_epoch:
+            Total number of batches to generate across all workers.
+        chunk_size:
+            Maximum number of consecutive waveforms to read at a time.
+        path:
+            Optional slash-delimited path to the group containing the
+            datasets. If omitted, the datasets are read from the root.
+    """
+
+    def __init__(
+        self,
+        fnames: Iterable[Path | str],
+        channels: Iterable[str],
+        batch_size: int,
+        batches_per_epoch: int,
+        chunk_size: int = 1000,
+        path: Path | str | None = None,
+    ) -> None:
+        self.fnames = tuple(fnames)
+        self.channels = tuple(channels)
+        self.batch_size = batch_size
+        self.batches_per_epoch = batches_per_epoch
+        self.chunk_size = chunk_size
+        self.path = None if path is None else str(path)
+
+    def _group(self, f: h5py.File) -> h5py.Group:
+        return f if self.path is None else f[self.path]
+
+    @cached_property
+    def _metadata(self) -> tuple[dict[Path | str, int], int]:
+        sizes = {}
+        waveform_size = 0
+        for fname in self.fnames:
+            with h5py.File(fname, "r") as f:
+                dset = self._group(f)[self.channels[0]]
+                sizes[fname], waveform_size = dset.shape
+                if dset.chunks is None:
+                    warnings.warn(
+                        f"File {fname} contains datasets that were generated "
+                        "without using chunked storage. This can have "
+                        "severe performance impacts at data loading time.",
+                        category=ContiguousHdf5Warning,
+                        stacklevel=2,
+                    )
+        return sizes, waveform_size
+
+    @property
+    def sizes(self) -> dict[Path | str, int]:
+        return self._metadata[0]
+
+    @property
+    def waveform_size(self) -> int:
+        return self._metadata[1]
+
+    @property
+    def num_channels(self) -> int:
+        return len(self.channels)
+
+    @property
+    def chunks_per_batch(self) -> int:
+        return math.ceil(self.batch_size / self.chunk_size)
+
+    @property
+    def total(self) -> int:
+        return sum(self.sizes.values())
+
+    @cached_property
+    def probs(self) -> np.ndarray:
+        return np.array([size / self.total for size in self.sizes.values()])
+
+    def __len__(self) -> int:
+        return self.batches_per_epoch
+
+    def sample_batch(self) -> WaveformTensor:
+        batch = np.zeros(
+            (self.batch_size, self.num_channels, self.waveform_size)
+        )
+        with ExitStack() as stack:
+            groups = {}
+            for i in range(self.chunks_per_batch):
+                fname = np.random.choice(self.fnames, p=self.probs)
+                batch_start = i * self.chunk_size
+                chunk_size = min(
+                    self.chunk_size, self.batch_size - batch_start
+                )
+                max_start = self.sizes[fname] - chunk_size
+                start = np.random.randint(0, max_start + 1)
+                if fname not in groups:
+                    f = stack.enter_context(h5py.File(fname, "r"))
+                    groups[fname] = self._group(f)
+                group = groups[fname]
+                for j, channel in enumerate(self.channels):
+                    batch[batch_start : batch_start + chunk_size, j] = group[
+                        channel
+                    ][start : start + chunk_size]
+        return torch.tensor(batch)
+
+    def __iter__(self) -> Iterator[WaveformTensor]:
+        for _ in range(_batches_for_worker(self.batches_per_epoch)):
             yield self.sample_batch()
