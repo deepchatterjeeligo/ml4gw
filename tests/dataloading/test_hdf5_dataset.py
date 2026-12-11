@@ -266,6 +266,26 @@ class TestHdf5WaveformLoader:
         fraction = (rows >= 100).double().mean().item()
         assert fraction == pytest.approx(0.75, abs=0.05)
 
+    @pytest.mark.parametrize("batch_size, chunk_size", [(13, 20), (20, 13)])
+    def test_file_too_small(
+        self, waveform_files, path, batch_size, chunk_size
+    ):
+        fnames, channels, _ = waveform_files
+        loader = Hdf5WaveformLoader(
+            fnames[::-1],
+            channels,
+            batch_size=batch_size,
+            batches_per_epoch=1,
+            chunk_size=chunk_size,
+            path=path,
+        )
+        with pytest.raises(ValueError) as error:
+            next(iter(loader))
+        assert str(error.value) == (
+            f"File {fnames[0]} contains 12 waveform rows, "
+            "but at least 13 are required"
+        )
+
     def test_multi_worker_epoch(self, loader, waveform_files):
         _, _, waveform_size = waveform_files
         assert loader.total == 48

@@ -228,6 +228,8 @@ class Hdf5WaveformLoader(torch.utils.data.IterableDataset):
             Total number of batches to generate across all workers.
         chunk_size:
             Maximum number of consecutive waveforms to read at a time.
+            Each file must contain at least the smaller of this value
+            and ``batch_size`` waveforms.
         path:
             Optional slash-delimited path to the group containing the
             datasets. If omitted, the datasets are read from the root.
@@ -256,10 +258,17 @@ class Hdf5WaveformLoader(torch.utils.data.IterableDataset):
     def _metadata(self) -> tuple[dict[Path | str, int], int]:
         sizes = {}
         waveform_size = 0
+        required_size = min(self.chunk_size, self.batch_size)
         for fname in self.fnames:
             with h5py.File(fname, "r") as f:
                 dset = self._group(f)[self.channels[0]]
-                sizes[fname], waveform_size = dset.shape
+                rows, waveform_size = dset.shape
+                if rows < required_size:
+                    raise ValueError(
+                        f"File {fname} contains {rows} waveform rows, "
+                        f"but at least {required_size} are required"
+                    )
+                sizes[fname] = rows
                 if dset.chunks is None:
                     warnings.warn(
                         f"File {fname} contains datasets that were generated "
